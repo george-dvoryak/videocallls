@@ -10,11 +10,94 @@ const PORT = process.env.PORT || 3000;
 
 const app = express();
 app.use(cors());
+app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Explicit root route to serve index.html (more robust across hosts)
 app.get('/', (_req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+// TURN credentials endpoint
+app.get('/api/turn-credentials', (_req, res) => {
+  try {
+    const iceServers = [];
+
+    // Add STUN servers (public fallback)
+    const stunServers = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' }
+    ];
+    iceServers.push(...stunServers);
+
+    // Add TURN servers if configured
+    const turnUrl = process.env.TURN_SERVER_URL;
+    const turnUsername = process.env.TURN_USERNAME;
+    const turnCredential = process.env.TURN_CREDENTIAL;
+    const turnSecret = process.env.TURN_SECRET;
+
+    if (turnUrl && turnUsername && turnCredential) {
+      // Use static credentials if provided
+      iceServers.push({
+        urls: turnUrl,
+        username: turnUsername,
+        credential: turnCredential
+      });
+    } else if (turnUrl && turnSecret) {
+      // Generate time-limited credentials using TURN REST API (coturn)
+      // Format per draft-uberti-behave-turn-rest-00:
+      // username: timestamp:username (Unix timestamp in seconds)
+      // password: HMAC-SHA1(username, secret)
+      const timestamp = Math.floor(Date.now() / 1000) + 3600; // 1 hour TTL
+      const username = `${timestamp}:turnuser`;
+      const crypto = require('crypto');
+      const hmac = crypto.createHmac('sha1', turnSecret);
+      hmac.update(username);
+      const credential = hmac.digest('base64');
+
+      // Support multiple TURN servers (comma-separated) for better connectivity
+      const turnUrls = turnUrl.includes(',')
+        ? turnUrl.split(',').map(url => url.trim())
+        : [turnUrl];
+      
+      turnUrls.forEach(url => {
+        // Ensure URL has proper format
+        let formattedUrl = url;
+        if (!formattedUrl.startsWith('turn:') && !formattedUrl.startsWith('turns:')) {
+          formattedUrl = `turn:${formattedUrl}`;
+        }
+        
+        iceServers.push({
+          urls: formattedUrl,
+          username: username,
+          credential: credential
+        });
+      });
+    }
+
+    // Support multiple TURN servers (fallback)
+    const additionalTurnUrl = process.env.TURN_SERVER_URL_2;
+    const additionalTurnUsername = process.env.TURN_USERNAME_2;
+    const additionalTurnCredential = process.env.TURN_CREDENTIAL_2;
+    if (additionalTurnUrl && additionalTurnUsername && additionalTurnCredential) {
+      iceServers.push({
+        urls: additionalTurnUrl,
+        username: additionalTurnUsername,
+        credential: additionalTurnCredential
+      });
+    }
+
+    res.json({ iceServers });
+  } catch (err) {
+    console.error('Error generating TURN credentials:', err);
+    // Fallback to STUN only
+    res.json({
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' }
+      ]
+    });
+  }
 });
 
 const server = http.createServer(app);

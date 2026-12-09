@@ -21,20 +21,70 @@ let currentRoomId = null;
 let localStream = null;
 let peerConnection = null;
 let isCaller = false;
+let iceServers = null; // Will be loaded dynamically
+let currentPeerId = null; // Track current peer for ICE restart
 
-// Configure ICE servers.
-// In production you should point this at TURN servers you control in your region.
-const ICE_SERVERS = (() => {
-  const fromEnv = window.ICE_SERVERS_OVERRIDE; // can be injected server-side if needed
-  if (Array.isArray(fromEnv) && fromEnv.length) return fromEnv;
-  // Default minimal config – replace with your own TURN infra for Russia
-  if (iceDescEl) {
-    iceDescEl.textContent = 'STUN only (replace with TURN in prod)';
+// Dynamic ICE servers loading with retry logic
+async function getIceServers(retryCount = 0) {
+  if (iceServers) {
+    return iceServers; // Cache for the session
   }
-  return [
-    { urls: 'stun:stun.l.google.com:19302' }
-  ];
-})();
+
+  const maxRetries = 3;
+  const retryDelay = 1000; // 1 second
+
+  try {
+    // Create abort controller for timeout (fallback for browsers without AbortSignal.timeout)
+    let abortController;
+    let timeoutId;
+    if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
+      abortController = { signal: AbortSignal.timeout(10000) };
+    } else {
+      abortController = new AbortController();
+      timeoutId = setTimeout(() => abortController.abort(), 10000);
+    }
+
+    const response = await fetch('/api/turn-credentials', {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      signal: abortController.signal
+    });
+    
+    if (timeoutId) clearTimeout(timeoutId);
+    
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    }
+    
+    const data = await response.json();
+    if (!data.iceServers || !Array.isArray(data.iceServers)) {
+      throw new Error('Invalid ICE servers response');
+    }
+    
+    iceServers = data.iceServers;
+    console.log('Loaded ICE servers:', iceServers);
+    return iceServers;
+  } catch (err) {
+    console.warn(`Failed to load TURN credentials (attempt ${retryCount + 1}/${maxRetries}):`, err);
+    
+    // Retry logic
+    if (retryCount < maxRetries && err.name !== 'AbortError') {
+      await new Promise(resolve => setTimeout(resolve, retryDelay * (retryCount + 1)));
+      return getIceServers(retryCount + 1);
+    }
+    
+    // Fallback to public STUN servers after all retries failed
+    console.warn('Using STUN fallback after all retries failed');
+    const fallbackServers = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' }
+    ];
+    iceServers = fallbackServers;
+    return fallbackServers;
+  }
+}
 
 function updateStatus(text) {
   statusText.textContent = text;
@@ -78,11 +128,67 @@ function showVideoPlaceholders() {
 }
 
 function setupSocketIfNeeded() {
-  if (socket) return;
-  socket = io();
+  if (socket && socket.connected) return;
+  
+  // Configure Socket.IO with auto-reconnect
+  socket = io({
+    reconnection: true,
+    reconnectionDelay: 1000,
+    reconnectionDelayMax: 5000,
+    reconnectionAttempts: Infinity,
+    timeout: 20000,
+    transports: ['websocket', 'polling'] // Fallback to polling if websocket fails
+  });
 
   socket.on('connect', () => {
     console.log('Socket connected:', socket.id);
+    updateStatus('Connected to server');
+    
+    // Restore room state after reconnection
+    if (currentRoomId) {
+      console.log('Rejoining room after reconnect:', currentRoomId);
+      socket.emit('join', currentRoomId);
+      
+      // If we had a peer connection, we may need to restart it
+      if (peerConnection && currentPeerId) {
+        const state = peerConnection.iceConnectionState;
+        if (state === 'failed' || state === 'disconnected' || state === 'closed') {
+          console.log('Peer connection in bad state, restarting...');
+          handleIceRestart().catch((err) => {
+            console.error('Failed to restart after reconnect:', err);
+          });
+        }
+      }
+    }
+  });
+
+  socket.on('disconnect', (reason) => {
+    console.log('Socket disconnected:', reason);
+    if (reason === 'io server disconnect') {
+      // Server disconnected, need to manually reconnect
+      socket.connect();
+    } else {
+      updateStatus('Reconnecting...');
+    }
+  });
+
+  socket.on('reconnect', (attemptNumber) => {
+    console.log('Socket reconnected after', attemptNumber, 'attempts');
+    updateStatus('Reconnected');
+  });
+
+  socket.on('reconnect_attempt', (attemptNumber) => {
+    console.log('Reconnection attempt', attemptNumber);
+    updateStatus(`Reconnecting... (attempt ${attemptNumber})`);
+  });
+
+  socket.on('reconnect_error', (error) => {
+    console.error('Reconnection error:', error);
+  });
+
+  socket.on('reconnect_failed', () => {
+    console.error('Reconnection failed');
+    updateStatus('Connection lost. Please refresh the page.');
   });
 
   socket.on('room-info', async ({ peers }) => {
@@ -90,6 +196,7 @@ function setupSocketIfNeeded() {
     // If there is already someone in the room, start negotiation as caller
     if (peers && peers.length > 0 && !peerConnection) {
       isCaller = true;
+      currentPeerId = peers[0];
       await ensurePeerConnection();
       await makeOffer(peers[0]);
     }
@@ -114,20 +221,57 @@ function setupSocketIfNeeded() {
       await ensurePeerConnection();
     }
 
+    // Track peer ID for ICE restart
+    if (!currentPeerId) {
+      currentPeerId = from;
+    }
+
     if (data.type === 'offer') {
       console.log('Received offer from', from);
-      await peerConnection.setRemoteDescription(new RTCSessionDescription(data));
-      const answer = await peerConnection.createAnswer();
-      await peerConnection.setLocalDescription(answer);
-      sendSignal({ targetId: from, data: peerConnection.localDescription });
+      currentPeerId = from;
+      
+      // Check if this is an ICE restart (offer with iceRestart flag)
+      const isIceRestart = data.sdp && data.sdp.includes('ice-ufrag') && 
+                          peerConnection.remoteDescription !== null;
+      
+      try {
+        await peerConnection.setRemoteDescription(new RTCSessionDescription(data));
+        const answer = await peerConnection.createAnswer();
+        await peerConnection.setLocalDescription(answer);
+        sendSignal({ targetId: from, data: peerConnection.localDescription });
+        
+        if (isIceRestart) {
+          updateStatus('Reconnecting...');
+        }
+      } catch (err) {
+        console.error('Error handling offer:', err);
+        // If setting remote description fails, try ICE restart
+        if (err.name === 'InvalidStateError' || err.name === 'OperationError') {
+          console.log('Attempting ICE restart due to offer error');
+          await handleIceRestart();
+        }
+      }
     } else if (data.type === 'answer') {
       console.log('Received answer from', from);
-      await peerConnection.setRemoteDescription(new RTCSessionDescription(data));
+      currentPeerId = from;
+      
+      try {
+        await peerConnection.setRemoteDescription(new RTCSessionDescription(data));
+      } catch (err) {
+        console.error('Error handling answer:', err);
+        if (err.name === 'InvalidStateError' || err.name === 'OperationError') {
+          console.log('Attempting ICE restart due to answer error');
+          await handleIceRestart();
+        }
+      }
     } else if (data.candidate) {
       try {
         await peerConnection.addIceCandidate(new RTCIceCandidate(data.candidate));
       } catch (err) {
-        console.error('Error adding received ICE candidate', err);
+        // Ignore errors for duplicate or stale candidates
+        if (err.name !== 'OperationError' && err.name !== 'InvalidStateError') {
+          console.error('Error adding received ICE candidate', err);
+        }
       }
     }
   });
@@ -262,49 +406,12 @@ async function ensureLocalStream() {
 async function ensurePeerConnection() {
   if (peerConnection) return peerConnection;
 
-  peerConnection = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  // Load ICE servers dynamically
+  const servers = await getIceServers();
+  peerConnection = new RTCPeerConnection({ iceServers: servers });
 
-  peerConnection.onicecandidate = (event) => {
-    if (event.candidate && socket && currentRoomId) {
-      // In 1:1 scenario, we don't know peer ID here; signaling handler passes correct target
-      // We handle ICE via negotiated target from offer/answer phase
-      // For simplicity, we send ICE to "other side" inferred from `isCaller`.
-      // This is MVP; for multi-party you'd track explicit peer IDs.
-      const candidate = event.candidate;
-      socket.emit('signal', {
-        roomId: currentRoomId,
-        targetId: null, // handled on server by broadcasting to room except sender
-        data: { candidate }
-      });
-    }
-  };
-
-  peerConnection.ontrack = (event) => {
-    console.log('Got remote track');
-    const remoteStream = event.streams[0];
-    remoteVideo.srcObject = remoteStream;
-    
-    // Ensure remote video is NOT muted (so you can hear the other person)
-    // and local video stays muted (to prevent echo)
-    remoteVideo.muted = false;
-    if (localVideo) {
-      localVideo.muted = true;
-    }
-    
-    // Mobile-specific: Set audio output to speaker/earpiece appropriately
-    if (remoteVideo.setSinkId && 'setSinkId' in remoteVideo) {
-      // On mobile, prefer speaker for better call quality
-      // This helps prevent echo by routing audio away from the microphone
-      remoteVideo.setSinkId('').catch((err) => {
-        console.log('Could not set audio sink (may not be supported):', err);
-      });
-    }
-    
-    // Ensure audio plays through the correct output device
-    remoteVideo.volume = 1.0;
-    
-    showVideoPlaceholders();
-  };
+  // Setup all event handlers
+  setupPeerConnectionHandlers();
 
   const stream = await ensureLocalStream();
   for (const track of stream.getTracks()) {
@@ -343,10 +450,196 @@ async function ensurePeerConnection() {
 
 async function makeOffer(targetId) {
   if (!peerConnection) await ensurePeerConnection();
+  currentPeerId = targetId; // Track peer for ICE restart
   const offer = await peerConnection.createOffer();
   await peerConnection.setLocalDescription(offer);
   sendSignal({ targetId, data: offer });
   updateStatus('Calling remote peer...');
+}
+
+// ICE Restart handler for network changes with retry logic
+async function handleIceRestart(retryCount = 0) {
+  const maxRetries = 3;
+  
+  if (!peerConnection || !currentRoomId || !currentPeerId) {
+    console.log('Cannot restart ICE: missing connection or peer info');
+    if (retryCount < maxRetries && currentRoomId) {
+      // Try to re-establish connection
+      console.log('Attempting to re-establish connection...');
+      await new Promise(resolve => setTimeout(resolve, 1000 * (retryCount + 1)));
+      return handleIceRestart(retryCount + 1);
+    }
+    return;
+  }
+
+  console.log(`Starting ICE restart... (attempt ${retryCount + 1})`);
+  updateStatus('Reconnecting due to network change...');
+
+  try {
+    // Save current stream
+    const savedStream = localStream;
+    
+    // Close old connection
+    peerConnection.close();
+    peerConnection = null;
+
+    // Reload ICE servers (in case TURN credentials expired)
+    iceServers = null;
+    const servers = await getIceServers();
+
+    // Create new peer connection with fresh ICE servers
+    peerConnection = new RTCPeerConnection({ iceServers: servers });
+
+    // Re-attach event handlers
+    setupPeerConnectionHandlers();
+
+    // Re-add tracks from saved stream
+    if (savedStream) {
+      for (const track of savedStream.getTracks()) {
+        peerConnection.addTrack(track, savedStream);
+      }
+    }
+
+    // Re-apply media parameters
+    try {
+      const senders = peerConnection.getSenders();
+      senders.forEach((sender) => {
+        if (!sender.track) return;
+        const params = sender.getParameters();
+        if (!params.encodings || !params.encodings.length) {
+          params.encodings = [{}];
+        }
+        const encoding = params.encodings[0];
+
+        if (sender.track.kind === 'video') {
+          encoding.maxBitrate = 1_200_000;
+        } else if (sender.track.kind === 'audio') {
+          encoding.maxBitrate = 128_000;
+        }
+
+        sender.setParameters(params).catch((err) => {
+          console.warn('Failed to apply RTP sender parameters after restart', err);
+        });
+      });
+    } catch (err) {
+      console.warn('Error tuning sender parameters after restart', err);
+    }
+
+    // Create new offer/answer
+    if (isCaller) {
+      // We're the caller, create new offer
+      const offer = await peerConnection.createOffer({ iceRestart: true });
+      await peerConnection.setLocalDescription(offer);
+      sendSignal({ targetId: currentPeerId, data: offer });
+      updateStatus('Reconnecting...');
+    } else {
+      // We're the callee, wait for new offer
+      updateStatus('Waiting for reconnection...');
+    }
+  } catch (err) {
+    console.error(`Error during ICE restart (attempt ${retryCount + 1}):`, err);
+    
+    // Retry if we haven't exceeded max retries
+    if (retryCount < maxRetries) {
+      console.log(`Retrying ICE restart in ${(retryCount + 1) * 2} seconds...`);
+      updateStatus(`Reconnection attempt ${retryCount + 2}...`);
+      await new Promise(resolve => setTimeout(resolve, 2000 * (retryCount + 1)));
+      return handleIceRestart(retryCount + 1);
+    }
+    
+    updateStatus('Reconnection failed. Please try rejoining.');
+    throw err;
+  }
+}
+
+// Setup peer connection event handlers (extracted for reuse)
+function setupPeerConnectionHandlers() {
+  if (!peerConnection) return;
+
+  peerConnection.onicecandidate = (event) => {
+    if (event.candidate && socket && currentRoomId) {
+      const candidate = event.candidate;
+      socket.emit('signal', {
+        roomId: currentRoomId,
+        targetId: currentPeerId || null,
+        data: { candidate }
+      });
+    }
+  };
+
+  peerConnection.oniceconnectionstatechange = () => {
+    const state = peerConnection.iceConnectionState;
+    console.log('ICE connection state:', state);
+    
+    if (state === 'failed' || state === 'disconnected') {
+      console.warn('ICE connection failed or disconnected, attempting restart...');
+      handleIceRestart().catch((err) => {
+        console.error('ICE restart failed:', err);
+        updateStatus('Connection lost. Trying to reconnect...');
+      });
+    } else if (state === 'connected' || state === 'completed') {
+      updateStatus('Connected');
+    } else if (state === 'checking') {
+      updateStatus('Connecting...');
+    }
+  };
+
+  peerConnection.onconnectionstatechange = () => {
+    const state = peerConnection.connectionState;
+    console.log('Connection state:', state);
+    
+    if (state === 'failed') {
+      console.warn('Connection failed, attempting ICE restart...');
+      handleIceRestart().catch((err) => {
+        console.error('ICE restart failed:', err);
+        updateStatus('Connection failed. Please try rejoining.');
+      });
+    } else if (state === 'connected') {
+      updateStatus('Connected');
+    } else if (state === 'connecting') {
+      updateStatus('Connecting...');
+    }
+  };
+
+  let iceGatheringTimeout = null;
+  peerConnection.onicegatheringstatechange = () => {
+    const state = peerConnection.iceGatheringState;
+    console.log('ICE gathering state:', state);
+    
+    if (state === 'gathering') {
+      iceGatheringTimeout = setTimeout(() => {
+        if (peerConnection && peerConnection.iceGatheringState === 'gathering') {
+          console.warn('ICE gathering timeout, forcing completion');
+          updateStatus('Connection taking longer than expected...');
+        }
+      }, 30000);
+    } else if (state === 'complete') {
+      if (iceGatheringTimeout) {
+        clearTimeout(iceGatheringTimeout);
+        iceGatheringTimeout = null;
+      }
+    }
+  };
+
+  peerConnection.ontrack = (event) => {
+    console.log('Got remote track');
+    const remoteStream = event.streams[0];
+    remoteVideo.srcObject = remoteStream;
+    
+    remoteVideo.muted = false;
+    if (localVideo) {
+      localVideo.muted = true;
+    }
+    
+    if (remoteVideo.setSinkId && 'setSinkId' in remoteVideo) {
+      remoteVideo.setSinkId('').catch((err) => {
+        console.log('Could not set audio sink:', err);
+      });
+    }
+    
+    remoteVideo.volume = 1.0;
+    showVideoPlaceholders();
+  };
 }
 
 async function joinRoom() {
@@ -368,6 +661,9 @@ async function joinRoom() {
     currentRoomId = roomId;
     setRoomLabel(roomId);
     setRoomIdInURL(roomId);
+    
+    // Save room ID to sessionStorage for reconnection
+    sessionStorage.setItem('currentRoomId', roomId);
 
     updateStatus('Joining room…');
     socket.emit('join', roomId);
@@ -400,7 +696,11 @@ function leaveRoom() {
   localVideo.srcObject = null;
   remoteVideo.srcObject = null;
   currentRoomId = null;
+  currentPeerId = null;
   isCaller = false;
+  
+  // Clear sessionStorage
+  sessionStorage.removeItem('currentRoomId');
 
   enableCallControls(false);
   joinBtn.disabled = false;
@@ -473,6 +773,72 @@ copyLinkBtn.addEventListener('click', () => {
   copyRoomLink();
 });
 
+// Network change detection and handling
+function setupNetworkChangeHandlers() {
+  // Online/offline events
+  window.addEventListener('online', () => {
+    console.log('Network online');
+    updateStatus('Network reconnected');
+    
+    // If we have an active call, proactively restart ICE
+    if (peerConnection && currentRoomId && currentPeerId) {
+      const state = peerConnection.iceConnectionState;
+      if (state === 'disconnected' || state === 'failed' || state === 'closed') {
+        console.log('Proactive ICE restart after network reconnection');
+        handleIceRestart().catch((err) => {
+          console.error('Proactive ICE restart failed:', err);
+        });
+      }
+    }
+  });
+
+  window.addEventListener('offline', () => {
+    console.log('Network offline');
+    updateStatus('Network disconnected');
+  });
+
+  // Network Information API (if available)
+  if ('connection' in navigator || 'mozConnection' in navigator || 'webkitConnection' in navigator) {
+    const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    
+    if (connection) {
+      connection.addEventListener('change', () => {
+        console.log('Network type changed:', {
+          effectiveType: connection.effectiveType,
+          downlink: connection.downlink,
+          rtt: connection.rtt
+        });
+        
+        // If network quality degraded significantly, consider ICE restart
+        if (peerConnection && currentRoomId && currentPeerId) {
+          const state = peerConnection.iceConnectionState;
+          // Only restart if connection is already having issues
+          if (state === 'disconnected' || state === 'failed') {
+            console.log('Network change detected, restarting ICE');
+            handleIceRestart().catch((err) => {
+              console.error('ICE restart after network change failed:', err);
+            });
+          }
+        }
+      });
+    }
+  }
+
+  // Visibility change (tab focus) - can indicate network state change
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && peerConnection && currentRoomId) {
+      // Tab became visible, check connection state
+      const state = peerConnection.iceConnectionState;
+      if (state === 'disconnected' || state === 'failed') {
+        console.log('Tab visible, checking connection state');
+        handleIceRestart().catch((err) => {
+          console.error('ICE restart after visibility change failed:', err);
+        });
+      }
+    }
+  });
+}
+
 // Initialize from URL room if present
 window.addEventListener('load', () => {
   // Verify critical elements exist
@@ -490,11 +856,22 @@ window.addEventListener('load', () => {
   }
   
   console.log('Page loaded, initializing...');
+  
+  // Setup network change handlers
+  setupNetworkChangeHandlers();
+  
+  // Try to restore room from sessionStorage
+  const savedRoomId = sessionStorage.getItem('currentRoomId');
   const roomFromURL = getRoomIdFromURL();
+  
   if (roomFromURL) {
     roomInput.value = roomFromURL;
     updateStatus('Ready. Click "Join" to enter the room from URL.');
     setRoomLabel(roomFromURL);
+  } else if (savedRoomId) {
+    roomInput.value = savedRoomId;
+    updateStatus('Previous room found. Click "Join" to reconnect.');
+    setRoomLabel(savedRoomId);
   } else {
     updateStatus('Idle. Choose a room to start.');
   }

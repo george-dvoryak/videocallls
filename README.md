@@ -52,38 +52,149 @@ You should see:
     - Join a room.
     - Exchange SDP offer/answer and ICE candidates.
 
-### 3. Adapting for Russia (STUN/TURN / routing)
+### 3. TURN Server Configuration (Required for Production)
 
-Right now the browser uses only a **public STUN server**:
+The app now **dynamically loads ICE servers** from the backend endpoint `/api/turn-credentials`. This allows you to configure TURN servers without modifying frontend code.
 
-```js
-const ICE_SERVERS = [
-  { urls: 'stun:stun.l.google.com:19302' }
-];
+**Для работы из любой сети (особенно из России) необходим TURN сервер.** Мы используем [coturn](https://github.com/coturn/coturn) - open source решение.
+
+#### Быстрая установка coturn
+
+**Полная инструкция:** См. [COTURN_SETUP.md](COTURN_SETUP.md)
+
+**Краткая версия:**
+
+1. **Установка на VPS:**
+```bash
+sudo apt update
+sudo apt install coturn -y
 ```
 
-For real-world reliability from Russia you should:
-
-- Deploy your own **TURN** (e.g. `coturn`) on infrastructure that works reliably in- and out-of-country.
-- Replace the `ICE_SERVERS` array in `public/webrtc.js` with something like:
-
-```js
-const ICE_SERVERS = [
-  { urls: 'stun:your-stun.yourdomain.ru:3478' },
-  {
-    urls: 'turn:your-turn.yourdomain.ru:3478',
-    username: 'user',
-    credential: 'password'
-  }
-];
+2. **Настройка `/etc/turnserver.conf`:**
+```ini
+listening-port=3478
+listening-ip=0.0.0.0
+external-ip=YOUR_SERVER_IP
+realm=yourdomain.com
+server-name=yourdomain.com
+use-auth-secret
+static-auth-secret=YOUR_SECRET_KEY_HERE
+min-port=49152
+max-port=65535
+verbose
 ```
 
-Later, you can:
+3. **Запуск:**
+```bash
+sudo systemctl enable coturn
+sudo systemctl start coturn
+```
 
-- Protect access with auth tokens.
-- Issue **per-call TURN credentials** from your backend.
+4. **Настройка файрвола:**
+```bash
+sudo ufw allow 3478/tcp
+sudo ufw allow 3478/udp
+sudo ufw allow 49152:65535/udp
+```
 
-### 4. Next step: Telegram bot (concept)
+#### Настройка в приложении
+
+В Render dashboard добавьте переменные окружения:
+
+```bash
+TURN_SERVER_URL=turn:YOUR_SERVER_IP:3478
+TURN_SECRET=YOUR_SECRET_KEY_HERE
+```
+
+Или если используете домен:
+
+```bash
+TURN_SERVER_URL=turn:turn.yourdomain.com:3478
+TURN_SECRET=YOUR_SECRET_KEY_HERE
+```
+
+**Важно:** `TURN_SECRET` должен совпадать с `static-auth-secret` в конфигурации coturn.
+
+#### Docker вариант (альтернатива)
+
+См. [COTURN_SETUP.md](COTURN_SETUP.md) для инструкций по Docker.
+
+#### Environment Variables
+
+Create a `.env` file in the project root:
+
+```bash
+# Server
+PORT=3000
+
+# TURN Configuration (coturn с TURN REST API)
+TURN_SERVER_URL=turn:your-turn-server.com:3478
+TURN_SECRET=your-shared-secret-minimum-32-chars
+
+# Optional: Multiple TURN servers (comma-separated)
+# TURN_SERVER_URL=turn:server1.com:3478,turn:server2.com:3478
+
+# Optional: Backup TURN server (static credentials)
+# TURN_SERVER_URL_2=turn:backup-turn-server.com:3478
+# TURN_USERNAME_2=backup-username
+# TURN_CREDENTIAL_2=backup-password
+```
+
+#### Генерация секретного ключа
+
+```bash
+openssl rand -base64 32
+```
+
+### 4. Деплой в Production
+
+#### Шаг 1: Деплой signaling сервера на Render
+
+1. Push код в GitHub
+2. Создайте новый Web Service на [Render](https://render.com)
+3. Подключите ваш GitHub репозиторий
+4. Настройки:
+   - **Environment**: Node
+   - **Build Command**: `npm install`
+   - **Start Command**: `npm start`
+   - **Environment Variables**: Добавьте `PORT` (автоматически устанавливается Render)
+
+#### Шаг 2: Настройка TURN сервера (coturn)
+
+**Вариант A: Отдельный VPS для coturn**
+
+1. Следуйте инструкциям в [COTURN_SETUP.md](COTURN_SETUP.md)
+2. После настройки получите публичный IP вашего TURN сервера
+3. В Render dashboard добавьте:
+   ```
+   TURN_SERVER_URL=turn:YOUR_TURN_SERVER_IP:3478
+   TURN_SECRET=ваш-секретный-ключ
+   ```
+
+**Вариант B: Docker на том же VPS**
+
+Если у вас есть VPS, можно запустить coturn в Docker (см. [COTURN_SETUP.md](COTURN_SETUP.md))
+
+#### Шаг 3: Проверка работы
+
+1. Откройте ваше приложение на Render
+2. Откройте Developer Tools (F12) → Console
+3. Присоединитесь к комнате
+4. В консоли должно быть: `Loaded ICE servers:` с вашим TURN сервером
+5. Протестируйте звонок между двумя устройствами в разных сетях
+
+### 5. Production Features
+
+The app now includes:
+
+- **Dynamic ICE server loading** - TURN credentials loaded from backend
+- **ICE restart on network change** - Automatic reconnection when switching networks (WiFi ↔ mobile)
+- **WebSocket auto-reconnect** - Signaling reconnects automatically with state restoration
+- **Network change detection** - Proactive reconnection when network quality changes
+- **Error handling with retry** - Automatic retries for failed operations
+- **Session persistence** - Room state saved for reconnection after page reload
+
+### 6. Next step: Telegram bot (concept)
 
 Once this is deployed on a public URL (say `https://calls.yourdomain.ru`), the flow for Telegram:
 
